@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="760" viewBox="0 0 1400 760">
+  <style>
+    .title { font: 700 34px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial; fill:#0b1220; }
+    .sub   { font: 16px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial; fill:#475569; }
+    .h     { font: 700 18px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial; fill:#0b1220; }
+    .t     { font: 15px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial; fill:#0b1220; }
+    .mono  { font: 14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill:#0b1220; }
+
+    .box   { fill:#ffffff; stroke:#0b1220; stroke-width:2; rx:16; }
+    .boxB  { fill:#f7fbff; stroke:#0b5fff; stroke-width:2; rx:16; }
+    .pill  { fill:#0b5fff; }
+    .pillT { font: 700 13px ui-sans-serif, system-ui; fill:#ffffff; }
+
+    .arrow { stroke:#0b1220; stroke-width:2.5; fill:none; marker-end:url(#ah); }
+    .arrowB{ stroke:#0b5fff; stroke-width:3; fill:none; marker-end:url(#ahB); }
+    .dash  { stroke:#94a3b8; stroke-width:2; stroke-dasharray:6 6; fill:none; marker-end:url(#ahG); }
+
+    .note  { fill:#fff7ed; stroke:#fb923c; stroke-width:2; rx:14; }
+  </style>
+
+  <defs>
+    <marker id="ah" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto">
+      <path d="M0,0 L12,6 L0,12" fill="#0b1220"/>
+    </marker>
+    <marker id="ahB" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto">
+      <path d="M0,0 L12,6 L0,12" fill="#0b5fff"/>
+    </marker>
+    <marker id="ahG" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto">
+      <path d="M0,0 L12,6 L0,12" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1400" height="760" fill="#ffffff"/>
+
+  <text x="60" y="72" class="title">Speculative decoding (SGLang): draft K tokens, verify once, accept many</text>
+  <text x="60" y="104" class="sub">Goal: reduce expensive target-model decode steps while keeping target-model quality.</text>
+
+  <!-- Step boxes -->
+  <rect x="60" y="150" width="330" height="150" class="box"/>
+  <rect x="470" y="150" width="390" height="150" class="boxB"/>
+  <rect x="940" y="150" width="400" height="150" class="box"/>
+
+  <!-- Step labels -->
+  <rect x="80" y="168" width="92" height="22" class="pill" rx="11"/>
+  <text x="92" y="184" class="pillT">STEP 1</text>
+  <text x="80" y="220" class="h">Incoming request</text>
+  <text x="80" y="250" class="t">Context prompt + sampling params</text>
+  <text x="80" y="280" class="mono">x₀..xₙ</text>
+
+  <rect x="490" y="168" width="92" height="22" class="pill" rx="11"/>
+  <text x="502" y="184" class="pillT">STEP 2</text>
+  <text x="490" y="220" class="h">Draft (fast)</text>
+  <text x="490" y="248" class="t">Draft model OR NGRAM proposes K tokens:</text>
+  <text x="490" y="277" class="mono">ŷ₁, ŷ₂, …, ŷₖ</text>
+
+  <rect x="960" y="168" width="92" height="22" class="pill" rx="11"/>
+  <text x="972" y="184" class="pillT">STEP 3</text>
+  <text x="960" y="220" class="h">Verify (accurate)</text>
+  <text x="960" y="248" class="t">Target model checks the K candidates</text>
+  <text x="960" y="277" class="t">in parallel (single verify step)</text>
+
+  <!-- Arrows -->
+  <path d="M390 225 L470 225" class="arrow"/>
+  <path d="M860 225 L940 225" class="arrowB"/>
+
+  <!-- Accept / reject box -->
+  <rect x="260" y="360" width="1080" height="250" class="box"/>
+  <text x="290" y="405" class="h">Accept / reject</text>
+  <text x="290" y="440" class="t">Accept the longest matching prefix of the drafted tokens.</text>
+  <text x="290" y="470" class="t">If the first mismatch is at position i, accept tokens 1..(i−1), reject token i, then continue.</text>
+
+  <text x="290" y="520" class="h">Key metric</text>
+  <text x="290" y="548" class="t">Accept length = average number of accepted tokens per verify step.</text>
+  <text x="290" y="575" class="t">Rule of thumb: ~1.x → little benefit; 2+ → speedups become likely.</text>
+
+  <!-- Loop arrow -->
+  <path d="M1040 300 C 1240 320, 1280 360, 1280 420" class="dash"/>
+  <path d="M1280 610 C 1280 700, 920 700, 860 610" class="dash"/>
+  <text x="1120" y="338" class="sub">repeat</text>
+
+  <!-- Small note -->
+  <rect x="60" y="360" width="170" height="250" class="note"/>
+  <text x="80" y="402" class="h">When it helps</text>
+  <text x="80" y="432" class="t">• structured / repetitive text</text>
+  <text x="80" y="458" class="t">• higher accept length</text>
+  <text x="80" y="498" class="h">When it hurts</text>
+  <text x="80" y="528" class="t">• unpredictable text</text>
+  <text x="80" y="554" class="t">• accept length ~1.x</text>
+
+  <text x="60" y="720" class="sub">Tip: In SGLang NGRAM mode, no extra draft model weights are loaded.</text>
+</svg>

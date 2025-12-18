@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520">
+  <style>
+    .title { font: 700 28px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial; fill:#111; }
+    .text  { font: 16px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial; fill:#111; }
+    .mono  { font: 14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill:#111; }
+    .small { font: 13px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial; fill:#111; }
+    .box   { fill:#fff; stroke:#222; stroke-width:2; rx:14; }
+    .box2  { fill:#f7fbff; stroke:#0b5fff; stroke-width:2; rx:14; }
+    .muted { fill:#555; font: 13px ui-sans-serif, system-ui; }
+    .arrow { stroke:#222; stroke-width:2.5; fill:none; marker-end:url(#arrowhead); }
+    .arrowb{ stroke:#0b5fff; stroke-width:3; fill:none; marker-end:url(#arrowheadb); }
+    .pill  { fill:#111; opacity:0.08; }
+  </style>
+
+  <defs>
+    <marker id="arrowhead" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto">
+      <path d="M0,0 L12,6 L0,12" fill="#222" />
+    </marker>
+    <marker id="arrowheadb" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto">
+      <path d="M0,0 L12,6 L0,12" fill="#0b5fff" />
+    </marker>
+  </defs>
+
+  <text x="40" y="55" class="title">RadixAttention: shared prefix -> reuse KV cache -> compute only suffix</text>
+  <text x="40" y="85" class="muted">(Conceptual diagram - not model math)</text>
+
+  <!-- Left: Request A -->
+  <rect x="40" y="120" width="520" height="140" class="box"/>
+  <text x="65" y="155" class="text"><tspan font-weight="700">Request A</tspan> prompt tokens</text>
+  <rect x="65" y="175" width="470" height="60" class="pill" rx="12"/>
+  <text x="80" y="205" class="mono">[ shared prefix ] + [ suffix A ]</text>
+  <text x="65" y="245" class="small">First time: no cache yet -> prefill computes KV for whole prompt</text>
+
+  <!-- Right: KV stored -->
+  <rect x="640" y="120" width="520" height="140" class="box2"/>
+  <text x="665" y="155" class="text"><tspan font-weight="700">Radix tree cache</tspan></text>
+  <text x="665" y="182" class="small">Store KV cache for prefixes so future requests can reuse it</text>
+  <text x="665" y="215" class="mono">shared prefix -> KV(prefix)</text>
+  <text x="665" y="242" class="mono">shared prefix + suffix A -> KV(full A)</text>
+
+  <path d="M560 190 L640 190" class="arrow"/>
+  <text x="575" y="178" class="small" fill="#222">store</text>
+
+  <!-- Bottom: Request B -->
+  <rect x="40" y="310" width="520" height="170" class="box"/>
+  <text x="65" y="345" class="text"><tspan font-weight="700">Request B</tspan> prompt tokens</text>
+  <rect x="65" y="365" width="470" height="60" class="pill" rx="12"/>
+  <text x="80" y="395" class="mono">[ shared prefix ] + [ suffix B ]</text>
+
+  <text x="65" y="430" class="small">RadixAttention does:</text>
+  <text x="85" y="455" class="small">1) longest-prefix match -> reuse KV(prefix)</text>
+  <text x="85" y="477" class="small">2) prefill only the new suffix B</text>
+
+  <!-- Arrow: match & reuse -->
+  <path d="M560 395 L640 395" class="arrowb"/>
+  <text x="565" y="382" class="small" fill="#0b5fff">match + reuse</text>
+
+  <!-- Bottom right: compute only suffix -->
+  <rect x="640" y="310" width="520" height="170" class="box2"/>
+  <text x="665" y="345" class="text"><tspan font-weight="700">What changes?</tspan></text>
+  <text x="665" y="375" class="small">Without prefix caching: compute KV for shared prefix again</text>
+  <text x="665" y="405" class="small">With RadixAttention: reuse KV(prefix) and compute only suffix</text>
+  <text x="665" y="445" class="mono">compute: KV(suffix B | KV(prefix))</text>
+
+  <!-- Footer -->
+  <text x="40" y="510" class="muted">Tip: \"shared prefix\" means the same leading token IDs, not just similar text.</text>
+</svg>

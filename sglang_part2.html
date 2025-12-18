@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SGLang Learning Series — Part 2</title>
+    <meta name="description" content="Part 2: Speculative Decoding (Draft + Verify) in Practice — how SGLang uses draft tokens and target verification to speed decoding." />
+    <meta property="og:type" content="article" />
+    <meta property="og:title" content="SGLang Learning Series — Part 2: Speculative Decoding (Draft + Verify) in Practice" />
+    <meta property="og:description" content="How speculative decoding drafts K tokens then verifies once with the target model, often accepting many tokens per step." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <style>
+      body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 40px; line-height: 1.6; color: #111; }
+      h1, h2, h3, h4 { line-height: 1.25; }
+      pre { overflow-x: auto; padding: 12px 14px; background: #0b1020; color: #e5e7eb; border-radius: 10px; }
+      code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      table { margin: 12px 0 18px; }
+      nav { margin-bottom: 18px; }
+      nav a { color: #0b5fff; text-decoration: none; margin-right: 12px; }
+      nav a:hover { text-decoration: underline; }
+    </style>
+  </head>
+  <body>
+<nav>
+  <a href="./index.html">Home</a>
+  <a href="./sglang_part1.html">Part 1</a>
+  <a href="./sglang_part2.html" aria-current="page">Part 2</a>
+</nav>
+<h1 class="graf graf--h1">SGLang Learning Series — Part 2: Speculative Decoding (Draft + Verify) in Practice</h1>
+<p class="graf graf--p">In Part 1, we focused on <strong class="markup--strong markup--p-strong">shared prefixes</strong>, <strong class="markup--strong markup--p-strong">KV cache</strong>, and <strong class="markup--strong markup--p-strong">RadixAttention</strong> (prefix caching).</p>
+<p class="graf graf--p">In Part 2, we’ll cover another major serving optimization in SGLang: <strong class="markup--strong markup--p-strong">speculative decoding</strong>.</p>
+<p class="graf graf--p">This post is written for beginners: we’ll treat it as a <strong class="markup--strong markup--p-strong">systems trick</strong>, not a math topic.</p>
+<h2 class="graf graf--h2">What problem does speculative decoding solve?</h2>
+<p class="graf graf--p">Large language models generate text token-by-token. Even if the model is fast, decoding can still be expensive because:</p>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li">Every new token requires compute on the target model</li>
+<li class="graf graf--li">Long generations mean lots of repeated “next token” steps</li>
+</ul>
+<p class="graf graf--p">Speculative decoding speeds this up by introducing a second “helper” that proposes multiple tokens at once.</p>
+<h2 class="graf graf--h2">The idea: Draft fast, verify with the real model</h2>
+<p class="graf graf--p">Speculative decoding uses two roles:</p>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Target model (big / accurate)</strong>: the model you actually care about (quality + correctness)</li>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Draft mechanism (small / fast)</strong>: proposes multiple next tokens quickly</li>
+</ul>
+<p class="graf graf--p">The workflow:</p>
+<ol>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Draft</strong> proposes (K) next tokens quickly</li>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Target</strong> verifies those (K) tokens (efficiently)</li>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Accept</strong> as many draft tokens as match the target model</li>
+<li class="graf graf--li">Repeat</li>
+</ol>
+<p class="graf graf--p">If the draft is often right, you get <strong class="markup--strong markup--p-strong">more than 1 token per expensive target step</strong>, which boosts throughput.</p>
+<figure style="margin: 24px 0;">
+  <img src="./speculative_decoding_clean.svg" alt="Speculative decoding flow: draft K tokens, verify once, accept many" style="max-width: 100%; height: auto; border: 1px solid #e5e7eb; border-radius: 10px;" />
+  <figcaption style="color:#6b7280; font-size: 14px; margin-top: 8px;">
+    Speculative decoding: draft K tokens, verify once, accept many.
+  </figcaption>
+</figure>
+<h2 class="graf graf--h2">SGLang options (what you’ll see in docs)</h2>
+<p class="graf graf--p">SGLang supports multiple speculative algorithms. Here are the common ones you’ll see:</p>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">EAGLE</strong>: uses a trained draft model (designed to match the target model well). Usually better acceptance than a generic small model, but it requires the right draft setup.</li>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">EAGLE3</strong>: a newer/improved EAGLE-style approach; generally aims for higher acceptance rates and better speedups when available for your model family.</li>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">STANDALONE</strong>: uses <em class="markup--em markup--p-em">any</em> smaller model as the draft model. Easy conceptually (“just pick a smaller model”), but acceptance can be lower, and if draft/target tokenizers differ you may need a <strong class="markup--strong markup--p-strong">vocabulary mapping</strong>.</li>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">NGRAM</strong>: a pattern-based “draft” with <strong class="markup--strong markup--p-strong">no draft model weights</strong> (it predicts from recent text patterns). This is the easiest to try on smaller GPUs, and it shines on repetitive/structured outputs.</li>
+</ul>
+<h2 class="graf graf--h2">The metric that matters: Accept length</h2>
+<p class="graf graf--p">When you benchmark speculative decoding in SGLang, you’ll often see:</p>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Accept length</strong>: average number of draft tokens accepted per verification step</li>
+</ul>
+<p class="graf graf--p">High-level intuition:</p>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Accept length ~ 1.x</strong> → draft is not matching well → overhead may outweigh benefit</li>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Accept length 2+</strong> → draft is matching better → real speedup becomes more likely</li>
+</ul>
+<p class="graf graf--p">We’ll see this clearly in the experiments.</p>
+<h2 class="graf graf--h2">Setup (what I used)</h2>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li">GPU: ~16GB VRAM</li>
+<li class="graf graf--li">Model: <code class="markup--code markup--pre-code">Qwen/Qwen2.5-1.5B-Instruct</code></li>
+<li class="graf graf--li">Benchmark tool: <code class="markup--code markup--pre-code">python -m sglang.bench_serving</code> (OpenAI chat compatible)</li>
+</ul>
+<h2 class="graf graf--h2">Experiment A (not great): random workload + NGRAM speculative decoding</h2>
+<h3 class="graf graf--h3">Why this test is interesting</h3>
+<p class="graf graf--p">Random-style workloads often produce less predictable token patterns. NGRAM draft may struggle to match, leading to low accept length.</p>
+<h3 class="graf graf--h3">Results</h3>
+<table style="border-collapse:collapse;width:100%;border:1px solid #ddd;">
+  <thead>
+    <tr>
+      <th style="border:1px solid #ddd;padding:8px;text-align:left;background:#f7f7f7;">Experiment A (random)</th>
+      <th style="border:1px solid #ddd;padding:8px;text-align:left;background:#f7f7f7;">Speculative decoding</th>
+      <th style="border:1px solid #ddd;padding:8px;text-align:left;background:#f7f7f7;">Output throughput (tok/s)</th>
+      <th style="border:1px solid #ddd;padding:8px;text-align:left;background:#f7f7f7;">Median TTFT (ms)</th>
+      <th style="border:1px solid #ddd;padding:8px;text-align:left;background:#f7f7f7;">Median E2E (ms)</th>
+      <th style="border:1px solid #ddd;padding:8px;text-align:left;background:#f7f7f7;">Accept length</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style="border:1px solid #ddd;padding:8px;">Baseline</td>
+      <td style="border:1px solid #ddd;padding:8px;">OFF</td>
+      <td style="border:1px solid #ddd;padding:8px;">1774.58</td>
+      <td style="border:1px solid #ddd;padding:8px;">41.38</td>
+      <td style="border:1px solid #ddd;padding:8px;">1197.64</td>
+      <td style="border:1px solid #ddd;padding:8px;">—</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ddd;padding:8px;">Spec (NGRAM)</td>
+      <td style="border:1px solid #ddd;padding:8px;">ON</td>
+      <td style="border:1px solid #ddd;padding:8px;">1653.61</td>
+      <td style="border:1px solid #ddd;padding:8px;">36.97</td>
+      <td style="border:1px solid #ddd;padding:8px;">1324.00</td>
+      <td style="border:1px solid #ddd;padding:8px;">1.41</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3 class="graf graf--h3">Conclusion</h3>
+<p class="graf graf--p">Speculative decoding is <strong class="markup--strong markup--p-strong">not universal</strong>. With low accept length, overhead can outweigh the benefit.</p>
+<p class="graf graf--p">This is not a failure of SGLang — it’s a reminder that speculative decoding depends heavily on <strong class="markup--strong markup--p-strong">workload predictability</strong>.</p>
+<h2 class="graf graf--h2">Experiment B (clear win): shared-prefix workload + NGRAM speculative decoding</h2>
+<h3 class="graf graf--h3">Why this test is interesting</h3>
+<p class="graf graf--p">This workload is built to have long shared prefixes and more consistent structure. It’s closer to many production patterns:</p>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li">shared system prompts</li>
+<li class="graf graf--li">templated agent scaffolding</li>
+<li class="graf graf--li">repeated prompt structures</li>
+</ul>
+<p class="graf graf--p">We use SGLang’s <code class="markup--code markup--pre-code">generated-shared-prefix</code> dataset.</p>
+<h3 class="graf graf--h3">How to run (baseline vs speculative)</h3>
+<h4>1) Start server (baseline)</h4>
+<pre class="graf graf--pre"><code class="markup--code markup--pre-code">python -m sglang.launch_server \
+  --model-path "Qwen/Qwen2.5-1.5B-Instruct" \
+  --host 0.0.0.0 --port 30000
+</code></pre>
+<h4>2) Benchmark (baseline)</h4>
+<pre class="graf graf--pre"><code class="markup--code markup--pre-code">python -m sglang.bench_serving \
+  --backend sglang-oai-chat \
+  --base-url http://127.0.0.1:30000 \
+  --model "Qwen/Qwen2.5-1.5B-Instruct" \
+  --dataset-name generated-shared-prefix \
+  --gsp-num-groups 64 \
+  --gsp-prompts-per-group 8 \
+  --gsp-system-prompt-len 2048 \
+  --gsp-question-len 128 \
+  --gsp-output-len 256 \
+  --num-prompts 512 \
+  --request-rate inf \
+  --max-concurrency 16
+</code></pre>
+<h4>3) Start server (spec ON, NGRAM)</h4>
+<pre class="graf graf--pre"><code class="markup--code markup--pre-code">python -m sglang.launch_server \
+  --model-path "Qwen/Qwen2.5-1.5B-Instruct" \
+  --host 0.0.0.0 --port 30000 \
+  --speculative-algorithm NGRAM \
+  --speculative-num-draft-tokens 8
+</code></pre>
+<h4>4) Benchmark again (same command)</h4>
+<p class="graf graf--p">Run the exact same <code class="markup--code markup--pre-code">bench_serving</code> command as baseline.</p>
+<h3 class="graf graf--h3">Results</h3>
+<table style="border-collapse:collapse;width:100%;border:1px solid #ddd;">
+  <thead>
+    <tr>
+      <th style="border:1px solid #ddd;padding:8px;text-align:left;background:#f7f7f7;">Experiment B (generated-shared-prefix)</th>
+      <th style="border:1px solid #ddd;padding:8px;text-align:left;background:#f7f7f7;">Speculative decoding</th>
+      <th style="border:1px solid #ddd;padding:8px;text-align:left;background:#f7f7f7;">Output throughput (tok/s)</th>
+      <th style="border:1px solid #ddd;padding:8px;text-align:left;background:#f7f7f7;">Median TTFT (ms)</th>
+      <th style="border:1px solid #ddd;padding:8px;text-align:left;background:#f7f7f7;">Median E2E (ms)</th>
+      <th style="border:1px solid #ddd;padding:8px;text-align:left;background:#f7f7f7;">Accept length</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style="border:1px solid #ddd;padding:8px;">Baseline</td>
+      <td style="border:1px solid #ddd;padding:8px;">OFF</td>
+      <td style="border:1px solid #ddd;padding:8px;">2002.17</td>
+      <td style="border:1px solid #ddd;padding:8px;">68.79</td>
+      <td style="border:1px solid #ddd;padding:8px;">1933.15</td>
+      <td style="border:1px solid #ddd;padding:8px;">—</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ddd;padding:8px;">Spec (NGRAM)</td>
+      <td style="border:1px solid #ddd;padding:8px;">ON</td>
+      <td style="border:1px solid #ddd;padding:8px;">2939.22</td>
+      <td style="border:1px solid #ddd;padding:8px;">28.53</td>
+      <td style="border:1px solid #ddd;padding:8px;">1232.46</td>
+      <td style="border:1px solid #ddd;padding:8px;">2.68</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3 class="graf graf--h3">Conclusion</h3>
+<p class="graf graf--p">On a shared-prefix workload, accept length is higher and speculative decoding can provide a clear speedup.</p>
+<h2 class="graf graf--h2">Practical takeaways</h2>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Always A/B benchmark</strong> (spec OFF vs spec ON) using the same model and dataset.</li>
+<li class="graf graf--li">Watch <strong class="markup--strong markup--p-strong">Accept length</strong>:<ul class="postList graf graf--ul">
+<li class="graf graf--li">If it’s ~1.x, speculation may not help for that workload.</li>
+<li class="graf graf--li">If it climbs to 2+, speedups are more likely.</li>
+</ul>
+</li>
+<li class="graf graf--li">NGRAM speculation is a great first step on smaller GPUs because it avoids loading a second model.</li>
+</ul>
+<h2 class="graf graf--h2">References</h2>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li">DeepWiki: Speculative Decoding and Draft Models: <code class="markup--code markup--pre-code">https://deepwiki.com/sgl-project/sglang/4.10-speculative-decoding-and-draft-models</code></li>
+</ul>
+  </body>
+</html>

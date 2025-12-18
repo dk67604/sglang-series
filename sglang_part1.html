@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SGLang Learning Series — Part 1</title>
+    <meta name="description" content="Part 1: Shared Prefix, KV Cache, and RadixAttention — how SGLang reuses KV for repeated prompt prefixes to reduce prefill cost." />
+    <meta property="og:type" content="article" />
+    <meta property="og:title" content="SGLang Learning Series — Part 1: Shared Prefix, KV Cache, and RadixAttention" />
+    <meta property="og:description" content="How SGLang reuses KV cache across shared prompt prefixes via RadixAttention to reduce prefill cost and latency." />
+    <meta name="twitter:card" content="summary" />
+    <style>
+      body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 40px; line-height: 1.6; color: #111; }
+      h1, h2, h3, h4 { line-height: 1.25; }
+      pre { overflow-x: auto; padding: 12px 14px; background: #0b1020; color: #e5e7eb; border-radius: 10px; }
+      code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      hr { border: 0; border-top: 1px solid #e5e7eb; margin: 22px 0; }
+      nav { margin-bottom: 18px; }
+      nav a { color: #0b5fff; text-decoration: none; margin-right: 12px; }
+      nav a:hover { text-decoration: underline; }
+      figure { margin: 18px 0; }
+    </style>
+  </head>
+  <body>
+<nav>
+  <a href="./index.html">Home</a>
+  <a href="./sglang_part1.html" aria-current="page">Part 1</a>
+  <a href="./sglang_part2.html">Part 2</a>
+</nav>
+<h1 class="graf graf--h1">SGLang Learning Series — Part 1: Shared Prefix, KV Cache, and RadixAttention</h1>
+<p class="graf graf--p">Most LLM apps repeat themselves.</p>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li">Every chat request begins with the same system prompt.</li>
+<li class="graf graf--li">Every agent call repeats the same tool instructions.</li>
+<li class="graf graf--li">Every extraction job uses the same template.</li>
+</ul>
+<p class="graf graf--p">If we recompute the model’s internal state for those repeated beginnings every time, we waste GPU time and increase latency.</p>
+<p class="graf graf--p">This is the practical idea behind <strong class="markup--strong markup--p-strong">RadixAttention in SGLang</strong>: <strong class="markup--strong markup--p-strong">reuse work when prompts share the same beginning</strong>.</p>
+<hr>
+<h2 class="graf graf--h2">Key term: what is a “shared prefix”?</h2>
+<p class="graf graf--p">A <strong class="markup--strong markup--p-strong">prefix</strong> is simply the <em class="markup--em markup--p-em">beginning</em> of a prompt.</p>
+<p class="graf graf--p">A <strong class="markup--strong markup--p-strong">shared prefix</strong> means <strong class="markup--strong markup--p-strong">two prompts start with the exact same token sequence</strong> (same tokenizer output IDs) for some length.</p>
+<h3 class="graf graf--h3">Example (human readable)</h3>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li">Prompt A: <code class="markup--code markup--pre-code">You are a helpful assistant. What is Python?</code></li>
+<li class="graf graf--li">Prompt B: <code class="markup--code markup--pre-code">You are a helpful assistant. What is JavaScript?</code></li>
+</ul>
+<p class="graf graf--p">Shared prefix (human view): <code class="markup--code markup--pre-code">You are a helpful assistant. What is</code></p>
+<h3 class="graf graf--h3">Example (system reality)</h3>
+<p class="graf graf--p">Under the hood, prompts become <strong class="markup--strong markup--p-strong">tokens</strong>. A shared prefix means the first N token IDs match:</p>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li">Prompt A tokens: <code class="markup--code markup--pre-code">[101, 203, 77, 55, 900, 12, 44, 88,  ...]</code></li>
+<li class="graf graf--li">Prompt B tokens: <code class="markup--code markup--pre-code">[101, 203, 77, 55, 900, 12, 44, 91,  ...]</code></li>
+</ul>
+<p class="graf graf--p">They share <code class="markup--code markup--pre-code">[101, 203, 77, 55, 900, 12, 44]</code> and then diverge.</p>
+<p class="graf graf--p">Why we care: if we already computed the model’s internal state for that shared beginning, we can reuse it.</p>
+<hr>
+<h2 class="graf graf--h2">The one concept you need: KV cache</h2>
+<p class="graf graf--p">When an LLM runs, it builds internal tensors that help it “remember” prior tokens while generating the next one. In transformer inference, the commonly discussed piece is the <strong class="markup--strong markup--p-strong">KV cache</strong>:</p>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">K</strong> = keys</li>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">V</strong> = values</li>
+</ul>
+<p class="graf graf--p">The KV cache is created during the <strong class="markup--strong markup--p-strong">prefill</strong> (processing the prompt) and then reused during <strong class="markup--strong markup--p-strong">decode</strong> (generating output token by token).</p>
+<h3 class="graf graf--h3">Two phases (practical mental model)</h3>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Prefill</strong>: “Read the prompt and build memory (KV).”</li>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Decode</strong>: “Generate next tokens using that memory.”</li>
+</ul>
+<p class="graf graf--p">Even if you don’t care about the math, the key takeaway is:</p>
+<blockquote class="graf graf--blockquote graf--pullquote">
+<p class="graf graf--p">Prefill is expensive, and repeated prefixes make it unnecessarily expensive.</p>
+</blockquote>
+<hr>
+<h2 class="graf graf--h2">Where RadixAttention fits (what it is / what it isn’t)</h2>
+<h3 class="graf graf--h3">RadixAttention <strong class="markup--strong markup--p-strong">is</strong></h3>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li">A <strong class="markup--strong markup--p-strong">prefix-caching</strong> + <strong class="markup--strong markup--p-strong">KV-cache management</strong> approach for inference serving</li>
+<li class="graf graf--li">A system that can say: “I’ve seen this beginning before—reuse its KV cache.”</li>
+</ul>
+<h3 class="graf graf--h3">RadixAttention <strong class="markup--strong markup--p-strong">is not</strong></h3>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li">A replacement for the model’s attention (not a new attention mechanism)</li>
+<li class="graf graf--li">A change to the model’s weights or training</li>
+</ul>
+<p class="graf graf--p">One-liner:</p>
+<blockquote class="graf graf--blockquote graf--pullquote">
+<p class="graf graf--p"><strong class="markup--strong markup--p-strong">The model computes KV; RadixAttention manages and reuses KV across requests.</strong></p>
+</blockquote>
+<hr>
+<h2 class="graf graf--h2">Why “Radix” (the data structure intuition)</h2>
+<p class="graf graf--p">To reuse KV across requests, we need a way to store many prefixes and quickly answer:</p>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li">“What’s the <strong class="markup--strong markup--p-strong">longest prefix</strong> of this new prompt that I’ve already cached?”</li>
+</ul>
+<p class="graf graf--p">SGLang uses a <strong class="markup--strong markup--p-strong">radix tree</strong> (a compact prefix tree):</p>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li">Paths represent token prefixes</li>
+<li class="graf graf--li">Shared beginnings are stored once</li>
+<li class="graf graf--li">Longest-prefix lookup is efficient</li>
+</ul>
+<h3 class="graf graf--h3">Tiny visualization</h3>
+<p class="graf graf--p">If you cache these:</p>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li"><code class="markup--code markup--pre-code">S + "What is" + "Python"</code></li>
+<li class="graf graf--li"><code class="markup--code markup--pre-code">S + "What is" + "JavaScript"</code></li>
+</ul>
+<p class="graf graf--p">You can store the shared part once:</p>
+<pre class="graf graf--pre"><code class="markup--code markup--pre-code">Root
+└─ S + "What is"
+   ├─ "Python"
+   └─ "JavaScript"
+</code></pre>
+<p class="graf graf--p">Each node can point to the KV cache for that prefix.</p>
+<hr>
+<h2 class="graf graf--h2">Diagram (recommended for Medium)</h2>
+<p class="graf graf--p">Here’s the idea in one picture:</p>
+<p class="graf graf--p"><strong class="markup--strong markup--p-strong">Caption</strong>: RadixAttention reuses KV cache for the shared prefix and computes only the suffix.</p>
+<figure>
+  <img src="./radixattention-diagram.svg" alt="RadixAttention: shared prefix -> reuse KV cache -> compute only suffix" style="max-width: 100%; height: auto; border: 1px solid #e5e7eb; border-radius: 10px;" />
+  <figcaption style="color:#6b7280; font-size: 14px; margin-top: 8px;">
+    RadixAttention idea: reuse cached prefix state (KV) and compute only the suffix.
+  </figcaption>
+</figure>
+<hr>
+<h2 class="graf graf--h2">How RadixAttention works (high-level loop)</h2>
+<p class="graf graf--p">When a new request arrives with prompt tokens <code class="markup--code markup--pre-code">T</code>:</p>
+<ol>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Find longest cached prefix</strong> <code class="markup--code markup--pre-code">P</code> of <code class="markup--code markup--pre-code">T</code> (via radix tree)</li>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Reuse KV</strong> for <code class="markup--code markup--pre-code">P</code></li>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Compute only the remaining suffix</strong> <code class="markup--code markup--pre-code">T[len(P):]</code></li>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Store/update</strong> the new prefix KV in the radix tree</li>
+</ol>
+<p class="graf graf--p">This is the entire trick: <strong class="markup--strong markup--p-strong">don’t redo prefill for what you already know</strong>.</p>
+<hr>
+<h2 class="graf graf--h2">Why this matters in real apps</h2>
+<p class="graf graf--p">RadixAttention helps most when prompts share stable scaffolding:</p>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Chat serving</strong>: repeated system prompts + similar conversation prefixes</li>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Few-shot prompting</strong>: many requests reuse the same examples</li>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Agents</strong>: repeated tool instructions and policies</li>
+<li class="graf graf--li"><strong class="markup--strong markup--p-strong">Batch jobs</strong>: templated prompts with different inputs</li>
+</ul>
+<p class="graf graf--p">It helps less when:</p>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li">Prompts have little shared beginning</li>
+<li class="graf graf--li">Cache is constantly evicted because memory is too tight</li>
+</ul>
+<hr>
+<h2 class="graf graf--h2">Try it yourself (run a server + minimal client)</h2>
+<p class="graf graf--p">This is the quickest way to <em class="markup--em markup--p-em">feel</em> what “shared prefix” means in practice.</p>
+<h3 class="graf graf--h3">1) Install SGLang</h3>
+<pre class="graf graf--pre"><code class="markup--code markup--pre-code">pip install -U sglang
+</code></pre>
+<p class="graf graf--p">If installation fails on your machine (CUDA / drivers / etc.), use the official install page for the right command for your setup:
+<code class="markup--code markup--pre-code">https://docs.sglang.io/get_started/install.html</code></p>
+<h3 class="graf graf--h3">2) Start an SGLang server</h3>
+<p class="graf graf--p">Pick a model you have access to (any supported Hugging Face model works). Example:</p>
+<pre class="graf graf--pre"><code class="markup--code markup--pre-code">python -m sglang.launch_server \
+  --model-path "Qwen/Qwen2.5-0.5B-Instruct" \
+  --host 0.0.0.0 \
+  --port 30000
+</code></pre>
+<p class="graf graf--p">Keep this terminal running.</p>
+<h3 class="graf graf--h3">3) Run a minimal Python client</h3>
+<p class="graf graf--p">Create <code class="markup--code markup--pre-code">try_sglang.py</code> and run it:</p>
+<pre class="graf graf--pre"><code class="markup--code markup--pre-code">from sglang import function, system, user, assistant, gen, set_default_backend, RuntimeEndpoint
+
+set_default_backend(RuntimeEndpoint("http://localhost:30000"))
+
+@function
+def ask(s, question: str):
+    # This “system” prefix is shared across calls → good for prefix caching
+    s += system("You are a helpful assistant. Answer in 1-2 sentences.")
+    s += user(question)
+    s += assistant(gen("answer", max_tokens=80))
+    return {"answer": s["answer"]}
+
+print(ask("What is Python?")["answer"])
+print(ask("What is JavaScript?")["answer"])
+</code></pre>
+<p class="graf graf--p">If your chosen model is gated on Hugging Face, run <code class="markup--code markup--pre-code">huggingface-cli login</code> first.</p>
+<pre class="graf graf--pre"><code class="markup--code markup--pre-code">python try_sglang.py
+</code></pre>
+<h3 class="graf graf--h3">What to notice</h3>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li">Both calls start with the same <strong class="markup--strong markup--p-strong">shared prefix</strong>: the <code class="markup--code markup--pre-code">system(...)</code> message.</li>
+<li class="graf graf--li">On a real workload (many requests), RadixAttention can reuse the KV cache for that prefix so the server does less repeated prefill work.</li>
+</ul>
+<hr>
+<h2 class="graf graf--h2">References (go deeper)</h2>
+<ul class="postList graf graf--ul">
+<li class="graf graf--li">DeepWiki (RadixAttention learning material): <code class="markup--code markup--pre-code">https://deepwiki.com/sgl-project/sgl-learning-materials/3.1-radixattention</code></li>
+<li class="graf graf--li">DeepWiki (SGLang overview): <code class="markup--code markup--pre-code">https://deepwiki.com/sgl-project/sglang/1-overview</code></li>
+<li class="graf graf--li">Official docs: <code class="markup--code markup--pre-code">https://docs.sglang.io/</code></li>
+</ul>
+<hr>
+<h3 class="graf graf--h3">Next in the series</h3>
+<p class="graf graf--p">In Part 2, we can connect this idea to <strong class="markup--strong markup--p-strong">SGLang Runtime (SRT)</strong> at a high level: scheduling, batching, and why cache reuse changes throughput/latency in production.</p>
+  </body>
+</html>
